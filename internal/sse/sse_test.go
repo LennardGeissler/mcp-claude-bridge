@@ -61,6 +61,66 @@ func TestParserStripsSingleLeadingSpace(t *testing.T) {
 	}
 }
 
+// TestParserFieldFormats covers the SSE field-format rules the parser is
+// expected to honor, per the WHATWG spec and the code comment in sse.go. Most
+// of these shapes are exercised indirectly by the other tests in this file;
+// the table form below keeps the happy-path contract explicit so a regression
+// in any single shape shows up as a named failure rather than a surprise in
+// a larger integration test.
+func TestParserFieldFormats(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		wantType string
+		wantData string
+	}{
+		{
+			// Issue #9: multi-line data joined with \n, paired with an event
+			// type and terminated by a blank line. This is the shape the
+			// bridge sees most often in practice (JSON payloads split across
+			// lines) so it gets an explicit named test.
+			name:     "multi-line data with event type",
+			input:    "event: message\ndata: line1\ndata: line2\n\n",
+			wantType: "message",
+			wantData: "line1\nline2",
+		},
+		{
+			name:     "single leading space after colon is stripped",
+			input:    "data: foo\n\n",
+			wantType: "",
+			wantData: "foo",
+		},
+		{
+			name:     "no space after colon is accepted",
+			input:    "data:foo\n\n",
+			wantType: "",
+			wantData: "foo",
+		},
+		{
+			name:     "bare field line without colon is treated as field with empty value",
+			input:    "data\n\n",
+			wantType: "",
+			wantData: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := NewParser(strings.NewReader(tt.input))
+			ev, err := p.Next()
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			if ev.Type != tt.wantType {
+				t.Errorf("Type = %q, want %q", ev.Type, tt.wantType)
+			}
+			if ev.Data != tt.wantData {
+				t.Errorf("Data = %q, want %q", ev.Data, tt.wantData)
+			}
+		})
+	}
+}
+
 func TestParserEOFWithoutTrailingBlankLine(t *testing.T) {
 	input := "event: endpoint\ndata: /messages?x=1\n"
 	p := NewParser(strings.NewReader(input))
