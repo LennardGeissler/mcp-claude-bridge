@@ -45,6 +45,13 @@ Go 1.22 or newer is required. On Windows, the produced file is `mcp-claude-bridg
 
 Pass MCP JSON on stdin. Responses appear on stdout, one JSON document per line.
 
+Two ready-to-pipe payloads live under [`examples/requests/`](examples/requests) for a quick smoke test:
+
+```bash
+cat examples/requests/initialize.json | ./mcp-claude-bridge --url https://your-mcp-host:5183/mcp --debug
+cat examples/requests/ping.json       | ./mcp-claude-bridge --url https://your-mcp-host:5183/mcp --debug
+```
+
 ### Use it from Claude Desktop
 
 Edit your Claude Desktop config file:
