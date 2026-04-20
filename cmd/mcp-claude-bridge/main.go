@@ -1,5 +1,7 @@
 // Command mcp-claude-bridge bridges an MCP stdio client (like
-// Claude Desktop) to a remote MCP server speaking the SSE transport.
+// Claude Desktop) to a remote MCP server. The remote may speak the
+// classic SSE+POST transport (--transport sse, default) or the
+// Streamable HTTP transport (--transport stream).
 package main
 
 import (
@@ -16,6 +18,9 @@ import (
 
 	"mcp-claude-bridge/internal/bridge"
 	"mcp-claude-bridge/internal/config"
+	"mcp-claude-bridge/internal/transport"
+	"mcp-claude-bridge/internal/transport/httpstream"
+	"mcp-claude-bridge/internal/transport/ssehttp"
 )
 
 // version is set via -ldflags "-X main.version=..." at release time.
@@ -46,9 +51,15 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 	logger := log.New(stderr, "["+binaryName+"] ", log.LstdFlags|log.Lmicroseconds)
-	logger.Printf("starting version=%s url=%s reconnect=%v", version, redactURL(cfg.URL), cfg.Reconnect)
+	logger.Printf("starting version=%s url=%s transport=%s reconnect=%v", version, redactURL(cfg.URL), cfg.Transport, cfg.Reconnect)
 	if cfg.InsecureSkipVerify {
 		logger.Printf("WARNING: TLS certificate verification is disabled (--insecure-skip-verify). Do not use in production.")
+	}
+
+	tr, err := buildTransport(cfg, logger)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 2
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -66,13 +77,27 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}()
 	defer signal.Stop(sigCh)
 
-	b := bridge.New(cfg, logger)
+	b := bridge.New(cfg, logger, tr)
 	if err := b.Run(ctx, stdin, stdout); err != nil {
 		logger.Printf("bridge stopped: %v", err)
 		return 1
 	}
 	logger.Printf("bridge stopped cleanly")
 	return 0
+}
+
+// buildTransport picks the transport implementation that matches
+// cfg.Transport. config.Parse has already validated the value, so any
+// unknown string here is a programmer error.
+func buildTransport(cfg *config.Config, logger *log.Logger) (transport.Transport, error) {
+	switch cfg.Transport {
+	case config.TransportSSE:
+		return ssehttp.New(cfg, logger), nil
+	case config.TransportStream:
+		return httpstream.New(cfg, logger), nil
+	default:
+		return nil, fmt.Errorf("unknown transport %q", cfg.Transport)
+	}
 }
 
 // redactURL strips basic-auth credentials from a URL before logging.

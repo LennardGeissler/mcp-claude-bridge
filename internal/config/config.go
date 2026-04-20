@@ -16,6 +16,7 @@ import (
 // Config holds all runtime options for the bridge.
 type Config struct {
 	URL                string
+	Transport          string
 	Headers            http.Header
 	PostTimeout        time.Duration
 	SSEHeaderTimeout   time.Duration
@@ -25,6 +26,14 @@ type Config struct {
 	Debug              bool
 	ShowVersion        bool
 }
+
+// TransportSSE and TransportStream are the allowed values for the
+// --transport flag. Kept as constants so main and tests can refer to
+// them by name rather than by magic string.
+const (
+	TransportSSE    = "sse"
+	TransportStream = "stream"
+)
 
 // headerFlag implements flag.Value so --header can be passed multiple times.
 type headerFlag struct {
@@ -78,7 +87,8 @@ func Parse(binaryName string, args []string, out io.Writer) (*Config, error) {
 	cfg := &Config{Headers: http.Header{}}
 	hf := &headerFlag{headers: cfg.Headers}
 
-	fs.StringVar(&cfg.URL, "url", "", "Remote MCP SSE URL (e.g. https://host:5183/mcp)")
+	fs.StringVar(&cfg.URL, "url", "", "Remote MCP endpoint URL (e.g. https://host:5183/mcp)")
+	fs.StringVar(&cfg.Transport, "transport", TransportSSE, "Remote transport: 'sse' (classic SSE+POST) or 'stream' (Streamable HTTP)")
 	fs.Var(hf, "header", "Extra request header 'Key: Value' (repeatable)")
 	fs.DurationVar(&cfg.PostTimeout, "post-timeout", 15*time.Second, "Timeout for POSTing a single outbound message")
 	fs.DurationVar(&cfg.SSEHeaderTimeout, "sse-header-timeout", 15*time.Second, "Timeout for receiving SSE response headers")
@@ -88,9 +98,10 @@ func Parse(binaryName string, args []string, out io.Writer) (*Config, error) {
 	fs.BoolVar(&cfg.Debug, "debug", false, "Enable verbose logging to stderr")
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "Print version and exit")
 	fs.Usage = func() {
-		fmt.Fprintf(out, "Usage: %s --url <sse-url> [options]\n\n", binaryName)
+		fmt.Fprintf(out, "Usage: %s --url <endpoint-url> [--transport sse|stream] [options]\n\n", binaryName)
 		fmt.Fprintf(out, "Bridges an MCP stdio client (e.g. Claude Desktop) to a remote MCP server\n")
-		fmt.Fprintf(out, "that exposes the SSE transport (GET sse endpoint + POST message endpoint).\n\n")
+		fmt.Fprintf(out, "that exposes either the classic SSE+POST transport (default) or the\n")
+		fmt.Fprintf(out, "Streamable HTTP transport (--transport stream).\n\n")
 		fmt.Fprintf(out, "Options:\n")
 		fs.PrintDefaults()
 	}
@@ -102,13 +113,15 @@ func Parse(binaryName string, args []string, out io.Writer) (*Config, error) {
 		fs.Usage()
 		return nil, errors.New("missing required --url")
 	}
+	switch cfg.Transport {
+	case TransportSSE, TransportStream:
+		// ok
+	default:
+		return nil, fmt.Errorf("invalid --transport %q (must be %q or %q)", cfg.Transport, TransportSSE, TransportStream)
+	}
 	cfg.Headers = hf.headers
 	if cfg.Headers == nil {
 		cfg.Headers = http.Header{}
-	}
-	// Always advertise that we accept SSE.
-	if cfg.Headers.Get("Accept") == "" {
-		cfg.Headers.Set("Accept", "text/event-stream")
 	}
 	if cfg.ReconnectBackoff <= 0 {
 		cfg.ReconnectBackoff = 2 * time.Second

@@ -16,14 +16,37 @@ func TestParseMinimal(t *testing.T) {
 	if cfg.URL != "https://example.test/mcp" {
 		t.Errorf("URL = %q", cfg.URL)
 	}
-	if got := cfg.Headers.Get("Accept"); got != "text/event-stream" {
-		t.Errorf("default Accept header = %q", got)
+	if cfg.Transport != "sse" {
+		t.Errorf("default Transport = %q, want %q", cfg.Transport, "sse")
 	}
 	if cfg.PostTimeout != 15*time.Second {
 		t.Errorf("default PostTimeout = %v", cfg.PostTimeout)
 	}
 	if cfg.Reconnect {
 		t.Errorf("Reconnect should default to false")
+	}
+}
+
+func TestParseTransportStream(t *testing.T) {
+	cfg, err := Parse("test", []string{
+		"--url", "https://example.test/mcp",
+		"--transport", "stream",
+	}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Transport != "stream" {
+		t.Errorf("Transport = %q, want %q", cfg.Transport, "stream")
+	}
+}
+
+func TestParseTransportInvalid(t *testing.T) {
+	_, err := Parse("test", []string{
+		"--url", "https://example.test/mcp",
+		"--transport", "bogus",
+	}, &bytes.Buffer{})
+	if err == nil {
+		t.Fatal("expected error for invalid --transport")
 	}
 }
 

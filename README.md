@@ -1,19 +1,21 @@
 # mcp-claude-bridge
 
-A tiny, dependency-free Go binary that lets **any stdio-only MCP client** (e.g. Claude Desktop) talk to a **remote MCP server** that speaks the SSE transport.
+A tiny, dependency-free Go binary that lets **any stdio-only MCP client** (e.g. Claude Desktop) talk to a **remote MCP server** over HTTP.
 
-If your MCP server runs on another machine, inside a container, or behind a reverse proxy, Claude Desktop can't reach it directly — Claude only knows how to launch a local process and speak MCP over stdin/stdout. `mcp-claude-bridge` is that local process: it reads stdio frames from Claude on one side and speaks SSE + HTTP POST to the remote server on the other.
+If your MCP server runs on another machine, inside a container, or behind a reverse proxy, Claude Desktop can't reach it directly — Claude only knows how to launch a local process and speak MCP over stdin/stdout. `mcp-claude-bridge` is that local process: it reads stdio frames from Claude on one side and speaks the server's HTTP-based MCP transport on the other.
 
 ```
-┌──────────────┐   stdio    ┌────────────────────┐   SSE + POST   ┌────────────┐
-│ Claude       │◄──────────►│ mcp-claude-bridge  │◄──────────────►│ MCP server │
-│ Desktop      │            │  (this repo)       │                │ (remote)   │
-└──────────────┘            └────────────────────┘                └────────────┘
+┌──────────────┐   stdio    ┌────────────────────┐   SSE / Streamable HTTP   ┌────────────┐
+│ Claude       │◄──────────►│ mcp-claude-bridge  │◄─────────────────────────►│ MCP server │
+│ Desktop      │            │  (this repo)       │                           │ (remote)   │
+└──────────────┘            └────────────────────┘                           └────────────┘
 ```
 
 ## Features
 
-- **Bi-directional bridging**: stdio ↔ SSE `GET` stream + HTTP `POST` message endpoint
+- **Two transports**:
+  - `sse` (default): classic SSE GET stream + HTTP POST message endpoint
+  - `stream`: MCP Streamable HTTP (single endpoint, inline JSON or SSE response bodies, optional server-push via GET)
 - **Flexible input framing**: accepts both LSP-style `Content-Length` frames and plain JSON-per-line
 - **Multiple headers**: pass `--header` repeatedly for auth tokens, tenant IDs, etc.
 - **Automatic reconnect** with capped exponential backoff (`--reconnect`)
@@ -78,16 +80,27 @@ On macOS/Linux the `command` is just the absolute path to the binary. Restart Cl
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--url` | _(required)_ | Remote MCP SSE URL, e.g. `https://host:5183/mcp` |
+| `--url` | _(required)_ | Remote MCP endpoint URL, e.g. `https://host:5183/mcp` |
+| `--transport` | `sse` | `sse` (classic SSE+POST) or `stream` (Streamable HTTP) |
 | `--header` | _(none)_ | Extra request header `Key: Value`. Repeatable. |
 | `--post-timeout` | `15s` | Timeout for a single outbound POST |
-| `--sse-header-timeout` | `15s` | Timeout for the SSE response headers on connect |
-| `--reconnect` | `false` | Reconnect SSE after transport errors |
+| `--sse-header-timeout` | `15s` | Timeout for response headers on the SSE stream |
+| `--reconnect` | `false` | Reconnect after transport errors |
 | `--reconnect-backoff` | `2s` | Initial backoff between reconnect attempts (capped at 30s, doubles on each retry) |
 | `--insecure-skip-verify` | `false` | Disable TLS verification. **Do not use in production.** |
 | `--debug` | `false` | Verbose logging to stderr |
 
 Run `mcp-claude-bridge -h` to see this list at runtime.
+
+## Choosing a transport
+
+The MCP spec is migrating from the classic SSE+POST pattern to **Streamable HTTP** — a single endpoint that replies to POSTs with either inline JSON, an SSE stream, or a 202 acknowledgment, plus an optional standalone GET stream for server-initiated messages.
+
+- **If your server advertises an SSE `endpoint` event on connect**, use the default `--transport sse`.
+- **If your server expects POSTs directly at the endpoint URL and speaks the Streamable HTTP shape**, use `--transport stream`. The bridge will track the `Mcp-Session-Id` header and echo it on every subsequent request.
+- Unsure? Try `sse` first; if you see `SSE handshake: ...` errors on startup, the remote probably speaks Streamable HTTP.
+
+The default will stay `sse` until the interoperability matrix (tracked in [#1](https://github.com/LennardGeissler/mcp-claude-bridge/issues/1)) shows Streamable HTTP is the safer choice against real-world servers.
 
 ## How input framing works
 

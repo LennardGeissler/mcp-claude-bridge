@@ -1,14 +1,18 @@
-// Package bridge wires the stdio and SSE transports together.
+// Package bridge wires the stdio transport to a pluggable remote
+// transport. It is deliberately oblivious to the concrete wire
+// protocol: a transport.Transport is injected from main, and the
+// bridge drives it the same way regardless of whether the remote
+// speaks SSE+POST or Streamable HTTP.
 //
 // A single Bridge value runs three cooperating workers:
 //
-//  1. stdinPump  — reads framed MCP messages from stdin and enqueues
+//  1. stdinPump — reads framed MCP messages from stdin and enqueues
 //     them onto the outgoing channel.
-//  2. sender     — pops outgoing messages and POSTs them to the current
-//     remote message endpoint; blocks while disconnected.
-//  3. ssePump    — (re)connects to the remote SSE URL, publishes the
-//     discovered message endpoint, and streams incoming events to
-//     stdout. With --reconnect it retries on error with backoff.
+//  2. sender    — pops outgoing messages and calls Session.Send on the
+//     current session; blocks while no session is open.
+//  3. receiver  — opens a Session via the Transport, publishes it,
+//     streams Session.Next() messages to stdout, and reconnects on
+//     transport error when --reconnect is set.
 //
 // The stdin reader cannot be interrupted via context on real os.Stdin,
 // so on shutdown it is intentionally left running; the caller is
@@ -16,59 +20,41 @@
 package bridge
 
 import (
-	"bytes"
 	"context"
-	"crypto/tls"
 	"errors"
-	"fmt"
 	"io"
 	"log"
-	"net/http"
-	"strings"
 	"sync"
 	"time"
 
 	"mcp-claude-bridge/internal/config"
-	"mcp-claude-bridge/internal/sse"
 	"mcp-claude-bridge/internal/stdio"
+	"mcp-claude-bridge/internal/transport"
 )
 
-// Bridge ties the stdio and SSE transports together. Create one with
-// New and drive it with Run. A Bridge value is single-use.
+// Bridge ties the stdio transport to the injected remote Transport.
+// Create one with New and drive it with Run. A Bridge value is
+// single-use.
 type Bridge struct {
-	cfg *config.Config
-	log *log.Logger
+	cfg       *config.Config
+	log       *log.Logger
+	transport transport.Transport
 
-	sseClient  *http.Client
-	postClient *http.Client
-
-	ep *endpointState
+	sess *sessionState
 }
 
-// New constructs a Bridge from a parsed Config. A nil logger is
-// replaced with a discard logger.
-func New(cfg *config.Config, logger *log.Logger) *Bridge {
+// New constructs a Bridge. A nil logger is replaced with a discard
+// logger. The transport argument must not be nil; main is responsible
+// for selecting the right implementation based on cfg.Transport.
+func New(cfg *config.Config, logger *log.Logger, tr transport.Transport) *Bridge {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
-
-	tlsCfg := &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify}
-
-	sseTransport := http.DefaultTransport.(*http.Transport).Clone()
-	sseTransport.ResponseHeaderTimeout = cfg.SSEHeaderTimeout
-	sseTransport.TLSClientConfig = tlsCfg
-
-	postTransport := http.DefaultTransport.(*http.Transport).Clone()
-	postTransport.TLSClientConfig = tlsCfg
-
 	return &Bridge{
-		cfg: cfg,
-		log: logger,
-		// NOTE: no Client.Timeout — SSE is long-lived. Per-POST
-		// timeouts are enforced with context.WithTimeout.
-		sseClient:  &http.Client{Transport: sseTransport},
-		postClient: &http.Client{Transport: postTransport},
-		ep:         newEndpointState(),
+		cfg:       cfg,
+		log:       logger,
+		transport: tr,
+		sess:      newSessionState(),
 	}
 }
 
@@ -78,7 +64,7 @@ func New(cfg *config.Config, logger *log.Logger) *Bridge {
 func (b *Bridge) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	defer b.ep.close()
+	defer b.sess.close()
 
 	outgoing := make(chan []byte, 16)
 
@@ -107,7 +93,7 @@ func (b *Bridge) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		report(b.pumpSSE(ctx, out))
+		report(b.pumpReceive(ctx, out))
 	}()
 
 	var runErr error
@@ -117,7 +103,7 @@ func (b *Bridge) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 		runErr = ctx.Err()
 	}
 	cancel()
-	b.ep.close()
+	b.sess.close()
 	wg.Wait()
 
 	if runErr == nil || errors.Is(runErr, io.EOF) || errors.Is(runErr, context.Canceled) {
@@ -154,50 +140,23 @@ func (b *Bridge) pumpSender(ctx context.Context, outgoing <-chan []byte) error {
 		case msg = <-outgoing:
 		}
 
-		endpoint, err := b.ep.get(ctx)
+		sess, err := b.sess.get(ctx)
 		if err != nil {
 			return err
 		}
-		if err := b.postOnce(ctx, endpoint, msg); err != nil {
+		if err := sess.Send(ctx, msg); err != nil {
 			if !b.cfg.Reconnect {
 				return err
 			}
 			// Under --reconnect we log and drop: the remote will have
 			// reset session state anyway, so retrying the old bytes
 			// isn't meaningful.
-			b.log.Printf("post failed (will drop and continue): %v", err)
+			b.log.Printf("send failed (will drop and continue): %v", err)
 		}
 	}
 }
 
-func (b *Bridge) postOnce(ctx context.Context, endpoint string, body []byte) error {
-	reqCtx := ctx
-	var cancel context.CancelFunc
-	if b.cfg.PostTimeout > 0 {
-		reqCtx, cancel = context.WithTimeout(ctx, b.cfg.PostTimeout)
-		defer cancel()
-	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header = b.cfg.Headers.Clone()
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := b.postClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("POST %s: %w", endpoint, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-		return fmt.Errorf("POST %s: %s: %s", endpoint, resp.Status, strings.TrimSpace(string(errBody)))
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	return nil
-}
-
-func (b *Bridge) pumpSSE(ctx context.Context, out io.Writer) error {
+func (b *Bridge) pumpReceive(ctx context.Context, out io.Writer) error {
 	backoff := b.cfg.ReconnectBackoff
 	const maxBackoff = 30 * time.Second
 
@@ -206,12 +165,12 @@ func (b *Bridge) pumpSSE(ctx context.Context, out io.Writer) error {
 			return err
 		}
 
-		conn, err := sse.Connect(ctx, b.sseClient, b.cfg.URL, b.cfg.Headers)
+		sess, err := b.transport.Open(ctx)
 		if err != nil {
 			if !b.cfg.Reconnect || ctx.Err() != nil {
 				return err
 			}
-			b.log.Printf("sse connect failed, retrying in %s: %v", backoff, err)
+			b.log.Printf("transport open failed, retrying in %s: %v", backoff, err)
 			if waitErr := sleep(ctx, backoff); waitErr != nil {
 				return waitErr
 			}
@@ -219,13 +178,12 @@ func (b *Bridge) pumpSSE(ctx context.Context, out io.Writer) error {
 			continue
 		}
 
-		b.log.Printf("sse connected, message endpoint: %s", conn.MessageEndpoint)
-		b.ep.set(conn.MessageEndpoint)
-		backoff = b.cfg.ReconnectBackoff // reset after a successful connect
+		b.sess.set(sess)
+		backoff = b.cfg.ReconnectBackoff // reset after a successful open
 
-		err = b.streamEvents(ctx, conn, out)
-		_ = conn.Close()
-		b.ep.clear()
+		err = b.streamMessages(ctx, sess, out)
+		_ = sess.Close()
+		b.sess.clear()
 
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -233,7 +191,7 @@ func (b *Bridge) pumpSSE(ctx context.Context, out io.Writer) error {
 		if !b.cfg.Reconnect {
 			return err
 		}
-		b.log.Printf("sse stream ended, reconnecting in %s: %v", backoff, err)
+		b.log.Printf("session ended, reconnecting in %s: %v", backoff, err)
 		if waitErr := sleep(ctx, backoff); waitErr != nil {
 			return waitErr
 		}
@@ -241,25 +199,17 @@ func (b *Bridge) pumpSSE(ctx context.Context, out io.Writer) error {
 	}
 }
 
-func (b *Bridge) streamEvents(ctx context.Context, conn *sse.Connection, out io.Writer) error {
+func (b *Bridge) streamMessages(ctx context.Context, sess transport.Session, out io.Writer) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ev, err := conn.Parser.Next()
+		msg, err := sess.Next(ctx)
 		if err != nil {
 			return err
 		}
-		b.debugf("remote -> stdout: event=%q data=%q", ev.Type, ev.Data)
-
-		if ev.Type != "" && !strings.EqualFold(ev.Type, "message") {
-			continue
-		}
-		data := strings.TrimSpace(ev.Data)
-		if data == "" || !stdio.LooksLikeJSON(data) {
-			continue
-		}
-		if err := stdio.WriteMessage(out, []byte(data)); err != nil {
+		b.debugf("remote -> stdout: %s", msg)
+		if err := stdio.WriteMessage(out, msg); err != nil {
 			return err
 		}
 	}
@@ -296,86 +246,86 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// endpointState holds the currently-active POST endpoint and blocks
-// readers while no endpoint is published.
+// sessionState holds the currently-active transport.Session and blocks
+// readers while no session is published.
 //
-// Internals: `ready` is a chan that is closed when an endpoint is
+// Internals: `ready` is a chan that is closed when a session is
 // available. After clear() it is replaced with a fresh open channel so
 // subsequent get() calls block again. All mutations happen under mu;
 // readyClosed tracks the lifecycle of the current ready channel so we
 // never close an already-closed channel.
-type endpointState struct {
+type sessionState struct {
 	mu          sync.Mutex
-	endpoint    string
+	current     transport.Session
 	ready       chan struct{}
 	readyClosed bool
 	closed      bool
 }
 
-func newEndpointState() *endpointState {
-	return &endpointState{ready: make(chan struct{})}
+func newSessionState() *sessionState {
+	return &sessionState{ready: make(chan struct{})}
 }
 
-func (e *endpointState) set(ep string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed {
+func (s *sessionState) set(sess transport.Session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
 		return
 	}
-	e.endpoint = ep
-	if !e.readyClosed {
-		close(e.ready)
-		e.readyClosed = true
+	s.current = sess
+	if !s.readyClosed {
+		close(s.ready)
+		s.readyClosed = true
 	}
 }
 
-func (e *endpointState) clear() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed {
+func (s *sessionState) clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
 		return
 	}
-	e.endpoint = ""
-	if e.readyClosed {
-		e.ready = make(chan struct{})
-		e.readyClosed = false
+	s.current = nil
+	if s.readyClosed {
+		s.ready = make(chan struct{})
+		s.readyClosed = false
 	}
 }
 
-func (e *endpointState) close() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed {
+func (s *sessionState) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
 		return
 	}
-	e.closed = true
-	if !e.readyClosed {
-		close(e.ready)
-		e.readyClosed = true
+	s.closed = true
+	if !s.readyClosed {
+		close(s.ready)
+		s.readyClosed = true
 	}
 }
 
-// get blocks until an endpoint is available or ctx is canceled. If the
+// get blocks until a session is available or ctx is canceled. If the
 // state is closed, it returns io.ErrClosedPipe.
-func (e *endpointState) get(ctx context.Context) (string, error) {
+func (s *sessionState) get(ctx context.Context) (transport.Session, error) {
 	for {
-		e.mu.Lock()
-		if e.closed {
-			e.mu.Unlock()
-			return "", io.ErrClosedPipe
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, io.ErrClosedPipe
 		}
-		if e.endpoint != "" {
-			ep := e.endpoint
-			e.mu.Unlock()
-			return ep, nil
+		if s.current != nil {
+			sess := s.current
+			s.mu.Unlock()
+			return sess, nil
 		}
-		ready := e.ready
-		e.mu.Unlock()
+		ready := s.ready
+		s.mu.Unlock()
 
 		select {
 		case <-ready:
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
 }

@@ -15,14 +15,14 @@ By participating in this project you agree to abide by our [Code of Conduct](COD
    go test ./...
    ```
 
-The integration test in `internal/bridge` spins up an in-process HTTP server — no external services are needed.
+The integration tests in `internal/bridge` and `internal/transport/httpstream` spin up in-process HTTP servers — no external services are needed.
 
 ## Ground rules
 
 - **Keep dependencies at zero.** The standard library is enough for everything here. If you think you need a dependency, open an issue first to discuss.
 - **Preserve cross-platform support.** Windows, macOS, and Linux all matter. Avoid `syscall`-only code; stick to `os` and `net/http`.
 - **Tests travel with changes.** New parsers get unit tests. New orchestration gets an integration test against the mock SSE server.
-- **Respect the public surface.** `cmd/mcp-claude-bridge/main.go` owns flag parsing and signals; `internal/bridge` owns orchestration; `internal/sse` and `internal/stdio` own their respective formats. Keep the separation.
+- **Respect the public surface.** `cmd/mcp-claude-bridge/main.go` owns flag parsing and signals; `internal/bridge` owns orchestration; `internal/stdio` owns stdio framing; `internal/sse` owns SSE parsing; `internal/transport` defines the `Transport`/`Session` interface that the bridge drives. Concrete transports live as siblings under `internal/transport/` (e.g. `ssehttp`, `httpstream`). To add a new remote protocol, implement `transport.Transport` in a new sibling package and wire it up in `main.buildTransport` — do not extend the `bridge` package with protocol-specific code.
 - **No hardcoded org or URL references in Go code.** The module path is deliberately neutral (`mcp-claude-bridge`) so forks don't need to rewrite `import` statements. Don't reintroduce `github.com/...` paths into `.go` files.
 - **Small PRs.** One logical change per PR, with a clear description of the problem and the approach.
 

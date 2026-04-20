@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"mcp-claude-bridge/internal/config"
+	"mcp-claude-bridge/internal/transport/ssehttp"
 )
 
 // mockServer implements the MCP SSE transport contract: a GET endpoint
@@ -103,9 +104,10 @@ func TestBridgeRoundTrip(t *testing.T) {
 		PostTimeout:      2 * time.Second,
 		SSEHeaderTimeout: 2 * time.Second,
 		ReconnectBackoff: 100 * time.Millisecond,
+		Transport:        "sse",
 	}
 	logger := log.New(os.Stderr, "[test] ", 0)
-	b := New(cfg, logger)
+	b := New(cfg, logger, ssehttp.New(cfg, logger))
 
 	inR, inW := io.Pipe()
 	var out safeBuffer
@@ -174,8 +176,10 @@ func TestBridgeContextCancel(t *testing.T) {
 		PostTimeout:      2 * time.Second,
 		SSEHeaderTimeout: 2 * time.Second,
 		ReconnectBackoff: 50 * time.Millisecond,
+		Transport:        "sse",
 	}
-	b := New(cfg, log.New(io.Discard, "", 0))
+	logger := log.New(io.Discard, "", 0)
+	b := New(cfg, logger, ssehttp.New(cfg, logger))
 
 	inR, inW := io.Pipe()
 	defer inW.Close()
